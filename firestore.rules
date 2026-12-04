@@ -1,0 +1,138 @@
+rules_version = '2';
+
+// Wasla security rules. Paste into Firebase Console > Firestore Database > Rules > Publish.
+// Every user is a Firebase Auth account. myName() maps the signed-in uid to the username
+// stored in uids/{uid}. Client code also filters private accounts and blocks, but these rules
+// are the real gate for writes. Reads of posts and stories are open to any signed-in user.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function myName() {
+      return get(/databases/$(database)/documents/uids/$(request.auth.uid)).data.username;
+    }
+
+    match /uids/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['username'])
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9_]{3,20}$')
+        && request.auth.token.email == request.resource.data.username + '@wasla.local';
+      allow update, delete: if false;
+    }
+
+    match /users/{name} {
+      allow read: if signedIn();
+      allow create: if signedIn() && myName() == name && request.resource.data.uid == request.auth.uid;
+      allow update: if signedIn() && myName() == name && request.resource.data.uid == resource.data.uid;
+      allow delete: if false;
+
+      match /secret/{key} {
+        allow read, write: if signedIn() && myName() == name;
+      }
+    }
+
+    match /follows/{id} {
+      allow read: if signedIn();
+      // A user follows someone directly (public account), or the account owner accepts a request.
+      allow create: if signedIn() && id == request.resource.data.follower + '__' + request.resource.data.followee
+        && (request.resource.data.follower == myName()
+          || (request.resource.data.followee == myName()
+            && exists(/databases/$(database)/documents/freq/$(request.resource.data.follower + '__' + myName()))));
+      allow delete: if signedIn() && resource.data.follower == myName();
+      allow update: if false;
+    }
+
+    match /freq/{id} {
+      allow read: if signedIn() && (resource == null
+        || resource.data.requester == myName() || resource.data.target == myName());
+      allow create: if signedIn() && request.resource.data.requester == myName()
+        && request.resource.data.target != myName()
+        && id == request.resource.data.requester + '__' + request.resource.data.target;
+      allow delete: if signedIn() && (resource.data.requester == myName() || resource.data.target == myName());
+      allow update: if false;
+    }
+
+    match /blocks/{id} {
+      allow read: if signedIn() && (resource == null
+        || resource.data.by == myName() || resource.data.of == myName());
+      allow create: if signedIn() && request.resource.data.by == myName()
+        && id == request.resource.data.by + '__' + request.resource.data.of;
+      allow delete: if signedIn() && resource.data.by == myName();
+      allow update: if false;
+    }
+
+    match /notes/{id} {
+      allow read, delete: if signedIn() && resource.data.to == myName();
+      allow create: if signedIn() && request.resource.data.from == myName()
+        && request.resource.data.to != myName();
+      allow update: if signedIn() && resource.data.to == myName()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+    }
+
+    match /chats/{id} {
+      allow read: if signedIn() && myName() in resource.data.parts;
+      allow create: if signedIn() && myName() in request.resource.data.parts
+        && request.resource.data.parts.size() == 2
+        && (id == request.resource.data.parts[0] + '__' + request.resource.data.parts[1]
+          || id == request.resource.data.parts[1] + '__' + request.resource.data.parts[0]);
+      allow update: if signedIn() && myName() in resource.data.parts
+        && request.resource.data.parts.size() == 2
+        && request.resource.data.parts.hasAll(resource.data.parts);
+      allow delete: if false;
+    }
+
+    match /msgs/{id} {
+      allow read: if signedIn() && myName() in resource.data.parts;
+      allow create: if signedIn() && request.resource.data.from == myName()
+        && request.resource.data.parts.size() == 2
+        && myName() in request.resource.data.parts
+        && request.resource.data.to in request.resource.data.parts
+        && (request.resource.data.chat == request.resource.data.parts[0] + '__' + request.resource.data.parts[1]
+          || request.resource.data.chat == request.resource.data.parts[1] + '__' + request.resource.data.parts[0])
+        && request.resource.data.body is string
+        && request.resource.data.body.size() <= 1000000;
+      // Either side may mark read or set reactions. Only the sender may edit the text.
+      allow update: if signedIn() && myName() in resource.data.parts
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'rx', 'body', 'edited'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['body', 'edited'])
+          || resource.data.from == myName());
+      allow delete: if signedIn() && resource.data.from == myName();
+    }
+
+    match /posts/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.user == myName()
+        && request.resource.data.body.size() <= 500
+        && request.resource.data.photo.size() <= 900000;
+      allow update: if signedIn() && (resource.data.user == myName()
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']));
+      allow delete: if signedIn() && resource.data.user == myName();
+
+      match /comments/{c} {
+        allow read: if signedIn();
+        allow create: if signedIn() && request.resource.data.user == myName()
+          && request.resource.data.body.size() <= 300;
+        allow delete: if signedIn() && resource.data.user == myName();
+        allow update: if false;
+      }
+    }
+
+    match /stories/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.user == myName()
+        && request.resource.data.photo.size() <= 900000;
+      allow delete: if signedIn() && resource.data.user == myName();
+      allow update: if false;
+    }
+
+    match /reports/{id} {
+      allow create: if signedIn() && request.resource.data.by == myName();
+      allow read, update, delete: if false;
+    }
+  }
+}
